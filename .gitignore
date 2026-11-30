@@ -1,0 +1,75 @@
+# =============================================================================
+# Python & uv Virtual Environments / Bytecode / Packaging
+# =============================================================================
+.venv/
+venv/
+ENV/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+eggs/
+.eggs/
+pip-wheel-metadata/
+
+# =============================================================================
+# Testing, Linting & Tool Caches
+# =============================================================================
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# =============================================================================
+# Drone Raw Footage, Telemetry Logs & Generated Analysis Outputs
+# =============================================================================
+# Keep folder structure via .gitkeep, ignore heavy raw footage & flight logs
+rstp/*
+!rstp/.gitkeep
+logs/*
+!logs/.gitkeep
+
+# Catch stray media / telemetry captures anywhere in the tree
+*.mov
+*.mp4
+*.mkv
+*.avi
+*.ts
+*.h264
+*.h265
+*.hevc
+*.sdp
+*.bin
+*.tlog
+*.ulg
+*.bbl
+*.DAT
+
+# Generated dashboards, JSONL alerts, snapshots & transcode proxies
+outputs/
+
+# =============================================================================
+# macOS, Windows, Linux & Editor Metadata
+# =============================================================================
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Secrets / local environment overrides
+.env
+.env.*
+!.env.example

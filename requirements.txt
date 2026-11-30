@@ -1,0 +1,8 @@
+# Core runtime dependencies (compatible with `uv pip install -r requirements.txt`)
+# For full project & CLI management with uv, run: `uv sync`
+matplotlib>=3.9.0
+numpy>=2.0.0
+opencv-python>=4.10.0
+pillow>=10.4.0
+pymavlink>=2.4.40
+rich>=13.7.0

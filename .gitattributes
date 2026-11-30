@@ -1,0 +1,31 @@
+# Normalize text files to LF line endings across macOS / Linux / Windows
+* text=auto eol=lf
+
+*.py      text diff=python
+*.md      text diff=markdown
+*.toml    text
+*.json    text
+*.jsonl   text
+*.yaml    text
+*.yml     text
+*.txt     text
+
+# Explicitly mark binary drone telemetry & video containers so Git never mangles bytes
+*.bin     binary
+*.tlog    binary
+*.ulg     binary
+*.bbl     binary
+*.DAT     binary
+*.mov     binary
+*.mp4     binary
+*.mkv     binary
+*.h264    binary
+*.hevc    binary
+*.png     binary
+*.jpg     binary
+*.jpeg    binary
+
+# Optional: Uncomment below if tracking small regression test clips/logs with Git LFS
+# tests/fixtures/*.bin  filter=lfs diff=lfs merge=lfs -text
+# tests/fixtures/*.tlog filter=lfs diff=lfs merge=lfs -text
+# tests/fixtures/*.mp4  filter=lfs diff=lfs merge=lfs -text
