@@ -14,7 +14,7 @@ errors whenever video or transport quality degrades:
   2. Codec Bitstream Layer:
      - DECODER_CORRUPTION: H.264 macroblock / slice concealment & bitstream errors
   3. OpenCV Pixel Computer-Vision Layer:
-     - FROZEN_FRAME      : Picture stuck (inter-frame MAD < 0.45 for >= 0.4s)
+     - FROZEN_FRAME      : Picture stuck (inter-frame MAD < 0.08 & <0.02% changed for >= 0.4s)
      - BLACK_FRAME       : Sensor dropout / black frames (mean Y < 18, P98 Y < 32)
      - GRAY_FRAME        : Solid flat gray loss-of-signal frames (std Y < 5.5)
      - MACROBLOCKING     : 8x8 DCT grid boundary gradient ratio R_block > 1.35
@@ -50,10 +50,11 @@ from urllib.parse import urlsplit
 os.environ.setdefault("MPLCONFIGDIR", "/tmp/mplconfig")
 import cv2
 import matplotlib
+
 matplotlib.use("Agg")
-import matplotlib.gridspec as gridspec
 import matplotlib.pyplot as plt
 import numpy as np
+from matplotlib import gridspec
 from rich.console import Console
 from rich.table import Table
 
@@ -163,6 +164,7 @@ class RTSPTransportReceiver:
         self.path = parsed.path or "/drone"
 
         self.sock: Optional[socket.socket] = None
+        self._rx_buf = bytearray()
         self.decoder_proc: Optional[subprocess.Popen] = None
         self.stop_event = threading.Event()
         self.eof_event = threading.Event()
@@ -172,7 +174,7 @@ class RTSPTransportReceiver:
         self.nominal_fps = 30.0
         self.sprop_nals: List[bytes] = []
 
-        # Shared thread-safe transport telemetry
+        # Shared thread-safe transport telemetry (monotonic totals; read-only snapshots)
         self.lock = threading.Lock()
         self.byte_window: Deque[Tuple[float, int]] = collections.deque()
         self.first_rtp_wall: Optional[float] = None
@@ -187,9 +189,7 @@ class RTSPTransportReceiver:
         self.lag_ms: float = 0.0
         self.total_rtp_packets: int = 0
         self.total_rtp_lost: int = 0
-        self.recent_rtp_lost: int = 0
         self.total_decoder_errors: int = 0
-        self.recent_decoder_errors: int = 0
         self.last_decoder_err_msg: str = ""
 
     def _send_rtsp_cmd(self, method: str, uri: str, cseq: int, extra: Optional[Dict[str, str]] = None) -> Tuple[int, Dict[str, str], str]:
@@ -201,7 +201,8 @@ class RTSPTransportReceiver:
         raw = ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8")
         self.sock.sendall(raw)
 
-        buf = b""
+        buf = bytes(self._rx_buf)
+        self._rx_buf.clear()
         while b"\r\n\r\n" not in buf:
             chunk = self.sock.recv(4096)
             if not chunk:
@@ -224,6 +225,9 @@ class RTSPTransportReceiver:
                 break
             rest += chunk
         body = rest[:clen].decode("utf-8", errors="replace")
+        # Preserve any TCP-coalesced bytes (e.g. first interleaved '$' RTP frame right after PLAY 200 OK)
+        if len(rest) > clen:
+            self._rx_buf.extend(rest[clen:])
         return status_code, headers, body
 
     def _probe_sps_dimensions(self) -> None:
@@ -355,23 +359,27 @@ class RTSPTransportReceiver:
             raise RuntimeError(f"RTSP SETUP failed with status {code}")
         session_id = setup_hdrs.get("session", "").split(";")[0].strip()
 
-        # Launch low-latency FFmpeg H.264 -> raw BGR24 pipe decoder
+        # Launch low-latency FFmpeg H.264 -> raw BGR24 pipe decoder.
+        # Avoid `-fflags nobuffer` (which discards probed opening IDR packets) and
+        # avoid `-flags2 +showall` (which emits reference-less gray frames before IDR lock).
         ffmpeg = find_binary("ffmpeg")
         cmd = [
             ffmpeg,
             "-hide_banner",
             "-loglevel",
             "warning",
-            "-fflags",
-            "nobuffer",
+            "-probesize",
+            "32768",
+            "-analyzeduration",
+            "0",
             "-flags",
             "low_delay",
-            "-flags2",
-            "+showall",
             "-threads",
             "1",
             "-f",
             "h264",
+            "-framerate",
+            str(round(self.nominal_fps)),
             "-i",
             "pipe:0",
             "-f",
@@ -420,12 +428,15 @@ class RTSPTransportReceiver:
             if any(k in low for k in err_keywords):
                 with self.lock:
                     self.total_decoder_errors += 1
-                    self.recent_decoder_errors += 1
                     self.last_decoder_err_msg = line[:140]
 
     def _recv_exact(self, n: int) -> Optional[bytes]:
         assert self.sock is not None
         buf = bytearray()
+        if self._rx_buf:
+            take = min(n, len(self._rx_buf))
+            buf.extend(self._rx_buf[:take])
+            del self._rx_buf[:take]
         while len(buf) < n and not self.stop_event.is_set():
             try:
                 chunk = self.sock.recv(n - len(buf))
@@ -443,6 +454,8 @@ class RTSPTransportReceiver:
         self.sock.settimeout(0.5)
         fua_buffer = bytearray()
         fua_active = False
+        fua_is_idr = False
+        fua_corrupted = False
         synced_to_idr = False
 
         try:
@@ -466,7 +479,7 @@ class RTSPTransportReceiver:
                     continue
 
                 now = time.monotonic()
-                b0, b1, seq, rtp_ts = struct.unpack(">BBHI", pkt[:8])
+                b0, _b1, seq, rtp_ts = struct.unpack(">BBHI", pkt[:8])
                 csrc_cnt = b0 & 0x0F
                 ext_bit = bool(b0 & 0x10)
                 pay_off = 12 + 4 * csrc_cnt
@@ -493,7 +506,6 @@ class RTSPTransportReceiver:
                         if 1 < diff_seq < 30000:
                             seq_gap = diff_seq - 1
                             self.total_rtp_lost += seq_gap
-                            self.recent_rtp_lost += seq_gap
                     self.prev_seq = seq
 
                     # Unwrap 32-bit 90kHz RTP timestamp
@@ -554,22 +566,34 @@ class RTSPTransportReceiver:
                     orig_type = fu_hdr & 0x1F
                     reconstructed_nal_hdr = bytes([(nal_hdr & 0xE0) | orig_type])
                     if start_bit:
-                        if orig_type == 5:
-                            synced_to_idr = True
-                        if synced_to_idr:
+                        if orig_type == 5 or synced_to_idr:
                             fua_buffer.clear()
                             fua_buffer.extend(b"\x00\x00\x00\x01")
                             fua_buffer.extend(reconstructed_nal_hdr)
                             fua_buffer.extend(payload[2:])
                             fua_active = True
-                    elif fua_active and synced_to_idr:
-                        # Even if seq_gap > 0, forward partial slice on end_bit so H.264 decoder
-                        # detects and logs real macroblock slice corruption!
+                            fua_is_idr = orig_type == 5
+                            fua_corrupted = False
+                        else:
+                            fua_active = False
+                            fua_is_idr = False
+                    elif fua_active:
+                        if seq_gap > 0:
+                            fua_corrupted = True
+                        # Even if seq_gap > 0 once synced, forward partial P-slice on end_bit so
+                        # H.264 decoder detects and logs real macroblock slice corruption!
                         fua_buffer.extend(payload[2:])
                         if end_bit:
-                            out_bytes = bytes(fua_buffer)
+                            if synced_to_idr:
+                                out_bytes = bytes(fua_buffer)
+                            elif fua_is_idr and not fua_corrupted:
+                                # Only lock onto initial IDR once all FU-A fragments arrive intact
+                                synced_to_idr = True
+                                out_bytes = bytes(fua_buffer)
                             fua_buffer.clear()
                             fua_active = False
+                            fua_is_idr = False
+                            fua_corrupted = False
 
                 if out_bytes:
                     try:
@@ -584,7 +608,16 @@ class RTSPTransportReceiver:
             except OSError:
                 pass
 
+    def get_stall_status(self) -> Tuple[bool, float]:
+        """Read-only stall probe for the watchdog thread (never resets counters)."""
+        now = time.monotonic()
+        with self.lock:
+            started = self.first_rtp_wall is not None
+            idle_s = (now - self.last_rtp_wall) if self.last_rtp_wall is not None else 0.0
+            return started, idle_s
+
     def snapshot_transport_stats(self) -> Dict[str, Any]:
+        """Return a non-destructive read-only snapshot of wire & decoder telemetry."""
         now = time.monotonic()
         with self.lock:
             cutoff = now - 1.0
@@ -592,10 +625,6 @@ class RTSPTransportReceiver:
                 self.byte_window.popleft()
             bits = sum(sz for _, sz in self.byte_window) * 8.0
             kbps = bits / 1000.0
-            lost_delta = self.recent_rtp_lost
-            self.recent_rtp_lost = 0
-            dec_delta = self.recent_decoder_errors
-            self.recent_decoder_errors = 0
             idle_s = (now - self.last_rtp_wall) if self.last_rtp_wall is not None else 0.0
             started = self.first_rtp_wall is not None
             return {
@@ -604,9 +633,7 @@ class RTSPTransportReceiver:
                 "wire_kbps": round(kbps, 1),
                 "lag_ms": round(self.lag_ms, 1),
                 "jitter_ms": round(self.jitter_s * 1000.0, 2),
-                "rtp_lost_delta": lost_delta,
                 "rtp_lost_total": self.total_rtp_lost,
-                "decoder_err_delta": dec_delta,
                 "decoder_err_total": self.total_decoder_errors,
                 "last_decoder_err": self.last_decoder_err_msg,
             }
@@ -923,13 +950,20 @@ def run_analyzer(
                 fps = (len(frame_times) - 1) / max(1e-3, frame_times[-1] - frame_times[0]) if len(frame_times) > 2 else 30.0
                 cv_m, prev_gray = compute_frame_cv_metrics(bgr, prev_gray)
                 is_black = cv_m["luma_mean"] < 18.0 and cv_m["luma_p98"] < 32.0
-                is_gray = (not is_black) and cv_m["luma_std"] < 5.5 and cv_m["sat_mean"] < 12.0
-                is_frozen = (not is_black) and (not is_gray) and cv_m["frame_mad"] < 0.45 and cv_m["changed_frac"] < 0.002
+                is_overexp = cv_m["overexp_frac"] > 0.50
+                is_gray = (not is_black) and (not is_overexp) and (25.0 <= cv_m["luma_mean"] <= 225.0) and cv_m["luma_std"] < 5.5 and cv_m["sat_mean"] < 12.0
                 is_blocky = cv_m["blockiness"] > 1.35
+                is_visually_clean = not (is_black or is_gray or is_overexp or is_blocky)
+                if el > 1.2 and is_visually_clean and cv_m["sharpness"] > 20.0:
+                    monitor.baseline_sharpness = 0.96 * monitor.baseline_sharpness + 0.04 * cv_m["sharpness"]
+                is_blur = el > 2.0 and is_visually_clean and cv_m["sharpness"] < min(18.0, 0.25 * monitor.baseline_sharpness)
+                is_frozen = is_visually_clean and (not is_blur) and cv_m["frame_mad"] < 0.08 and cv_m["changed_frac"] < 0.0002
                 monitor.trigger_or_update("BLACK_FRAME", "CRITICAL", monitor.update_streak("black", is_black) >= 4, el, cv_m["luma_mean"], f"Black frame (mean Y={cv_m['luma_mean']})", cv_m, bgr)
                 monitor.trigger_or_update("GRAY_FRAME", "CRITICAL", monitor.update_streak("gray", is_gray) >= 4, el, cv_m["luma_std"], f"Gray frame (std Y={cv_m['luma_std']})", cv_m, bgr)
                 monitor.trigger_or_update("FROZEN_FRAME", "CRITICAL", monitor.update_streak("frozen", is_frozen) >= 12, el, cv_m["frame_mad"], f"Picture stuck (MAD={cv_m['frame_mad']})", cv_m, bgr)
                 monitor.trigger_or_update("MACROBLOCKING", "WARNING", monitor.update_streak("blocky", is_blocky) >= 4, el, cv_m["blockiness"], f"Blockiness R={cv_m['blockiness']}", cv_m, bgr)
+                monitor.trigger_or_update("BLUR_DEFOCUS", "WARNING", monitor.update_streak("blur", is_blur) >= 6, el, cv_m["sharpness"], f"Optical blur (sharpness={cv_m['sharpness']})", cv_m, bgr)
+                monitor.trigger_or_update("OVEREXPOSED", "WARNING", monitor.update_streak("overexp", is_overexp) >= 5, el, cv_m["overexp_frac"] * 100.0, f"Overexposed ({cv_m['overexp_frac']*100:.1f}%)", cv_m, bgr)
                 monitor.ts_history.append({**cv_m, "t": el, "wire_kbps": 0.0, "lag_ms": 0.0, "jitter_ms": 0.0, "fps": fps, "rtp_lost_delta": 0.0, "decoder_err_delta": 0.0})
         finally:
             cap.release()
@@ -952,18 +986,18 @@ def run_analyzer(
             if el > duration_s:
                 rx.close()
                 break
-            st = rx.snapshot_transport_stats()
-            if st["started"] and not rx.eof_event.is_set():
-                stalled = st["idle_s"] > monitor.stall_threshold_s
+            started, idle_s = rx.get_stall_status()
+            if started and not rx.eof_event.is_set():
+                stalled = idle_s > monitor.stall_threshold_s
                 if stalled:
                     monitor.trigger_or_update(
                         "STREAM_STALL",
                         "CRITICAL",
                         True,
                         el,
-                        st["idle_s"] * 1000.0,
-                        f"No RTP video packets for {st['idle_s']*1000:.0f} ms (network/encoder freeze)",
-                        {"idle_ms": round(st["idle_s"] * 1000.0, 1)},
+                        idle_s * 1000.0,
+                        f"No RTP video packets for {idle_s*1000:.0f} ms (network/encoder freeze)",
+                        {"idle_ms": round(idle_s * 1000.0, 1)},
                     )
                 else:
                     monitor.trigger_or_update("STREAM_STALL", "CRITICAL", False, el, 0.0, "", {})
@@ -974,6 +1008,8 @@ def run_analyzer(
     prev_gray: Optional[np.ndarray] = None
     frame_times: Deque[float] = collections.deque(maxlen=25)
     frame_idx = 0
+    prev_rtp_lost_total = 0
+    prev_dec_err_total = 0
 
     try:
         while (time.monotonic() - t0) < duration_s:
@@ -995,6 +1031,10 @@ def run_analyzer(
             monitor.trigger_or_update("STREAM_STALL", "CRITICAL", False, el, 0.0, "", {})
 
             tp = rx.snapshot_transport_stats()
+            rtp_lost_delta = max(0, tp["rtp_lost_total"] - prev_rtp_lost_total)
+            prev_rtp_lost_total = tp["rtp_lost_total"]
+            dec_err_delta = max(0, tp["decoder_err_total"] - prev_dec_err_total)
+            prev_dec_err_total = tp["decoder_err_total"]
             cv_m, prev_gray = compute_frame_cv_metrics(bgr, prev_gray)
 
             # Evaluate pixel conditions
@@ -1039,8 +1079,8 @@ def run_analyzer(
                 tp["wire_kbps"] < monitor.min_bitrate_kbps or tp["wire_kbps"] < 0.25 * monitor.baseline_kbps
             )
             is_lagging = el > 1.0 and tp["lag_ms"] > monitor.lag_threshold_ms
-            has_pkt_loss = tp["rtp_lost_delta"] > 0
-            has_dec_err = tp["decoder_err_delta"] > 0
+            has_pkt_loss = rtp_lost_delta > 0
+            has_dec_err = dec_err_delta > 0
 
             # Trigger stateful alerts with frame-count hysteresis
             monitor.trigger_or_update(
@@ -1063,10 +1103,15 @@ def run_analyzer(
                 cv_m,
                 bgr,
             )
+            # Use falling-edge hysteresis (3 non-frozen frames to clear) so a 1-frame IDR
+            # quantization ripple inside a frozen stream doesn't split one freeze into two episodes.
+            frozen_on = monitor.update_streak("frozen", is_frozen) >= 12
+            frozen_clear = monitor.update_streak("not_frozen", not is_frozen) >= 3
+            frozen_active = frozen_on or ("FROZEN_FRAME" in monitor.active and not frozen_clear)
             monitor.trigger_or_update(
                 "FROZEN_FRAME",
                 "CRITICAL",
-                monitor.update_streak("frozen", is_frozen) >= 12,
+                frozen_active,
                 el,
                 cv_m["frame_mad"],
                 f"Picture is stuck/frozen (MAD={cv_m['frame_mad']:.3f}, changed={cv_m['changed_frac']*100:.3f}%)",
@@ -1124,7 +1169,7 @@ def run_analyzer(
                 bgr,
             )
 
-            # Packet-loss & bitstream-corruption episodes (stay active across a 10-frame decay window)
+            # Packet-loss & bitstream-corruption episodes (stay active across a 12-frame decay window)
             loss_hold = monitor.update_streak("no_loss", not has_pkt_loss)
             monitor.trigger_or_update(
                 "RTP_PACKET_LOSS",
@@ -1132,8 +1177,8 @@ def run_analyzer(
                 has_pkt_loss or ("RTP_PACKET_LOSS" in monitor.active and loss_hold < 12),
                 el,
                 float(tp["rtp_lost_total"]),
-                f"RTP sequence packet loss detected (+{tp['rtp_lost_delta']} lost, total={tp['rtp_lost_total']})",
-                {"lost_delta": float(tp["rtp_lost_delta"]), "lost_total": float(tp["rtp_lost_total"])},
+                f"RTP sequence packet loss detected (+{rtp_lost_delta} lost, total={tp['rtp_lost_total']})",
+                {"lost_delta": float(rtp_lost_delta), "lost_total": float(tp["rtp_lost_total"])},
                 bgr,
             )
 
@@ -1156,8 +1201,8 @@ def run_analyzer(
                     "lag_ms": tp["lag_ms"],
                     "jitter_ms": tp["jitter_ms"],
                     "fps": round(fps, 2),
-                    "rtp_lost_delta": float(tp["rtp_lost_delta"]),
-                    "decoder_err_delta": float(tp["decoder_err_delta"]),
+                    "rtp_lost_delta": float(rtp_lost_delta),
+                    "decoder_err_delta": float(dec_err_delta),
                     **cv_m,
                 }
             )

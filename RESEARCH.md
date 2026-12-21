@@ -31,12 +31,12 @@ I had two log files in `logs/`: `log171.bin` and `flight.tlog`. While building `
 - **`.tlog` (MAVLink telemetry)** is recorded on the Ground Control Station over radio (1–10 Hz). It has lower rate, but survives if the drone is lost/crashed and keeps radio `RSSI`, noise floor, ECC fixes, and dropped packet counts.
 
 **Interesting findings from the two stored logs:**
-- **`log171.bin` (Onboard Quadcopter Log):** Turned out to be a real crash log. The drone flew fine in `LOITER`, then switched to `ACRO` (`t=217s`). At `t=238.7s` the pilot pushed full pitch stick for a flip too close to the ground without cutting throttle, hit the ground upside down (`4.8G`, `Roll ~ 180°`), triggered `ERR[EKFCHECK]` (`Alt` went to `-15.3m` underground), and **Motor 2 stayed maxed at `1853 PWM` for 13 seconds** while inverted because the drone was never disarmed. I also pulled unusual hardware metrics from it: battery internal resistance (`44.2 mOhm` via `dV/dI` regression), a `+65 us` hover motor imbalance (CG shift), `IMU3` heating `+16.3°C` (3x faster than `IMU1/2`), and a `64.6 ms` main-loop stall from SD card writes.
+- **`log171.bin` (Onboard Quadcopter Log):** Turned out to be a real crash log. The drone flew fine in `LOITER`, then switched to `ACRO` (`t=217s`). At `t=238.7s` the pilot pushed full pitch stick for a flip too close to the ground without cutting throttle, hit the ground upside down (`4.8G`, `Roll ~ 180°`), triggered `ERR[EKFCHECK]` (`Alt` went to `-15.3m` underground), and **Motor 2 stayed maxed at `1853 PWM` for 13 seconds** while inverted because the drone was never disarmed. I also pulled unusual hardware metrics from it: SoC-detrended battery internal resistance (`22.3 mOhm` / `5.6 mOhm/cell` via `V = V0 - a*mAh - R_int*I`), a `+64 us` hover motor split (`M1/M2` CCW diagonal vs. `M3/M4` CW diagonal, indicating yaw torque bias or CG shift), `IMU3` heating `+16.3°C` (3x faster than `IMU1/2`), and a `64.6 ms` main-loop stall from SD card writes.
 - **`flight.tlog` (GCS Telemetry Log):** Covered 40.7 minutes and 11 flights. Showed 34 `PreArm: Need 3D Fix` rejections, `2.4%` MAVLink packet loss, a beta-firmware `SYS_STATUS.load` overflow (`2611%`), and an operator re-arming *after* a `Low Battery!` alert — pulling `56.4A` and dropping a 3S battery to **`8.48V` (`2.83V/cell`)**, which permanently damages cells and risks ESC brownout.
 
 ### Step 2: RTSP Stream Simulation & Broken-Stream Analyzer (`rtsp_testing/`)
 
-I wanted to stream `rstp/test_footage.mov` over RTSP and catch video errors in real time, and hit three technical hurdles along the way:
+I wanted to stream `rtsp/test_footage.mov` over RTSP and catch video errors in real time, and hit three technical hurdles along the way:
 
 1. **Difficulty — Raw 8K Cinema Footage (`prepare_proxy.py`):**
    `test_footage.mov` is a 12.2 GB DJI Inspire 3 file in **8192x3424 60fps 16-bit Linear Bayer ProRes RAW (`3.23 Gbps`)**. Standard FFmpeg and OpenCV stopped after 2 frames because DJI pads each `prrf` frame to 512-byte SSD sectors. Also, raw linear sensor data looks almost black (`mean Y < 12`, causing false black-frame alerts) and decodes at `0.64x` speed on CPU (causing fake lag).
@@ -47,6 +47,17 @@ I wanted to stream `rstp/test_footage.mov` over RTSP and catch video errors in r
 3. **Difficulty — Calm Drone Hover vs. Stuck Picture:**
    On the clean Arctic harbor clip, the drone hovers very steadily over calm water (`MAD ~ 0.22`), which initially triggered false `FROZEN_FRAME` alerts, and mid-GOP stream joins caused brief gray frames.
    - **Fix:** Synced decoding on the first IDR keyframe and separated hover from real freezes (`MAD < 0.08` and `< 0.02%` changed pixels). Clean baseline runs now produce **0 false alarms**, while chaos mode catches every injected visual, codec, and network fault with JSONL logs, snapshots, and a dashboard.
+
+### Step 3: ISR Gimbal QA (`ISR_GIMBAL_TEST_PLAN.md`, `gimbal_qa/`) & 240fps Latency Stand (`latency_bench/`)
+
+- **1-Page ISR Gimbal Test Plan (`ISR_GIMBAL_TEST_PLAN.md`):** Wrote a practical hardware/flight checklist covering power sag under full throttle, vibration/CRC checks, Day ↔ IR-cut switching & mechanical stickiness, Thermal FFC shutter freezes, joystick slew response, stabilization on sharp `±35°` banks, and Laser Rangefinder (LRF) accuracy, boresight alignment, eye-safety lock, and target GPS projection.
+- **Gimbal Telemetry + Video Horizon Verification (`gimbal_qa/analyze_gimbal.py`):**
+  - Decoded the hidden `djmd` Protobuf metadata track inside `rtsp/test_footage.mov` (`1,944` frames): the Inspire 3 airframe banked up to `-11.5°` (`-10.2°` mean) into Arctic crosswind while the Zenmuse X9-8K gimbal held `0.001°` IMU Roll RMS, and an independent OpenCV sea-horizon detector confirmed **`0.08°` optical jitter** with `2.8 ms` camera-to-gimbal timestamp skew.
+  - Audited `MOUNT_STATUS` in `logs/flight.tlog` and caught unphysical `+174.5° / -191.7°` gimbal angles from a misconfigured `MNT_TYPE`.
+  - Automated bench verifiers for joystick deadtime (`< 80 ms`), `±35°` roll torque-clip slip, jammed IR-cut pink cast (CIE Lab `a*` shift), and LRF slant-range target GPS projection (`< 5 m` CEP).
+- **Automated 240fps Glass-to-Glass Latency Bench (`latency_bench/measure_latency.py`):**
+  - Instead of fragile digit OCR that breaks on motion blur or compression, I paired human-readable `SS.mmm` digits with a **28-bit binary optical cell grid + 4-bit CRC** and 4 green corner fiducials.
+  - OpenCV auto-locates both screens (Source Monitor + GCS Tablet), unwarps perspective via homography, rejects torn LCD mid-refresh frames (~12% of 240fps frames), and gates firmware builds against a `120 ms` P95 SLA.
 
 ---
 
@@ -63,7 +74,7 @@ I wanted to stream `rstp/test_footage.mov` over RTSP and catch video errors in r
    - Cross-check `ATT.Roll/Pitch` against video horizon tilt to test gimbal stabilization under sharp maneuvers.
    - Compare `IMU.Gyr` against video optical flow to catch silent encoder freezes during flight.
    - Correlate `CURR` / `POWR.Vcc` spikes with `BLACK_FRAME` / camera resets (power sag & EMI check), `VIBE` / `RCOU` with blur/"jello", and `GPS` + `Yaw` + `RSSI` with `RTP_PACKET_LOSS` / `LOW_BITRATE` (antenna shadowing map).
-2. **Automated Glass-to-Glass Latency Bench Script:**
-   - Python + OpenCV script reading a millisecond timer / QR clock across source and GCS screens for firmware latency regression.
-3. **ISR Gimbal Hardware Test Checklist & Suite:**
-   - Structured test plan and scripts covering Day/IR mode switching (and IR-cut filter stickiness), joystick slew response latency, horizon hold during rapid Roll/Pitch changes, laser rangefinder accuracy, and KLV (`djmd` / `MISB ST 0601`) metadata sync.
+2. **Harden Physical Lab & Modern UAV Protocol Support:**
+   - Upgrade `latency_bench` fiducials from HSV green squares to **ArUco / AprilTag** markers with per-card white/black dynamic exposure calibration.
+   - Extend `rtsp_analyzer` to support **UDP RTP/MPEG-TS**, **H.265/HEVC (RFC 7798)**, RTSP Digest auth, and `GET_PARAMETER`/RTCP keepalives for real tactical gimbals.
+   - Add **PX4 `.ulg` (ULog)** parsing alongside ArduPilot 4.x (`TimeUS` / `BAT` / `XKF4`) and commit compact CI regression fixtures + GitHub Actions workflow.

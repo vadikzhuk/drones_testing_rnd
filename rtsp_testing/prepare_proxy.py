@@ -2,7 +2,7 @@
 """
 Prepare Streamable H.264 Proxies from Raw Drone Cinema Footage
 ==============================================================
-Inspects the source video (e.g., rstp/test_footage.mov — 12.2 GB 8K60 16-bit
+Inspects the source video (e.g., rtsp/test_footage.mov — 12.2 GB 8K60 16-bit
 Linear Bayer Apple ProRes RAW from DJI Inspire 3) and generates:
   1. clean_proxy.mp4 : Properly white-balanced, Rec.709 gamma-graded 1280x536
                        30fps 4.0 Mbps H.264 streamable proxy (0 B-frames, 1s GOP,
@@ -27,7 +27,7 @@ import struct
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Tuple
 
 
 def find_binary(name: str) -> str:
@@ -124,7 +124,7 @@ def _stream_dji_prores_raw_30fps_to_ffmpeg(input_path: Path, clean_out: Path, vf
     stts = struct.pack(">I4sIIII", 24, b"stts", 0, 1, n_frames, 1)
     stsc = struct.pack(">I4sIIIII", 28, b"stsc", 0, 1, 1, 1, 1)
     stsz = struct.pack(">I4sIII", 20 + 4 * n_frames, b"stsz", 0, 0, n_frames) + b"".join(
-        struct.pack(">I", l) for l in prrf_lens
+        struct.pack(">I", pkt_len) for pkt_len in prrf_lens
     )
 
     def build_moov(chunk_offs: List[int]) -> bytes:
@@ -157,9 +157,9 @@ def _stream_dji_prores_raw_30fps_to_ffmpeg(input_path: Path, clean_out: Path, vf
     dummy_moov = build_moov([0] * n_frames)
     cur = len(ftyp) + len(dummy_moov) + 16
     real_offs: List[int] = []
-    for l in prrf_lens:
+    for pkt_len in prrf_lens:
         real_offs.append(cur)
-        cur += l
+        cur += pkt_len
     real_moov = build_moov(real_offs)
     mdat_hdr = struct.pack(">I4sQ", 1, b"mdat", 16 + sum(prrf_lens))
 
@@ -202,9 +202,9 @@ def _stream_dji_prores_raw_30fps_to_ffmpeg(input_path: Path, clean_out: Path, vf
     assert proc.stdin is not None
     proc.stdin.write(ftyp + real_moov + mdat_hdr)
     with input_path.open("rb") as f:
-        for idx, l in zip(indices, prrf_lens):
+        for idx, pkt_len in zip(indices, prrf_lens):
             f.seek(offs[idx])
-            proc.stdin.write(f.read(l))
+            proc.stdin.write(f.read(pkt_len))
     proc.stdin.close()
     rc = proc.wait()
     if rc != 0:
@@ -221,7 +221,6 @@ def build_clean_proxy(input_path: Path, clean_out: Path, force: bool = False) ->
     vstream = next(s for s in meta["streams"] if s.get("codec_type") == "video")
     codec = vstream.get("codec_name", "")
     pix_fmt = vstream.get("pix_fmt", "")
-    transfer = vstream.get("color_transfer", "")
 
     clean_out.parent.mkdir(parents=True, exist_ok=True)
 
@@ -335,8 +334,8 @@ def build_chaos_proxy(clean_proxy: Path, chaos_out: Path, force: bool = False) -
             [
                 ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
                 "-loop", "1", "-t", "2.0", "-framerate", "30", "-i", str(still_png),
-                *common_x264, "-b:v", "3600k", "-minrate", "3200k", "-maxrate", "4000k", "-bufsize", "3600k",
-                "-x264-params", f"{x264_gop}:filler=1", str(f_freeze),
+                *common_x264, "-b:v", "3600k", "-minrate", "3600k", "-maxrate", "3600k", "-bufsize", "3600k",
+                "-x264-params", f"{x264_gop}:nal-hrd=cbr:filler=1", str(f_freeze),
             ],
             check=True,
         )
@@ -344,25 +343,27 @@ def build_chaos_proxy(clean_proxy: Path, chaos_out: Path, force: bool = False) -
 
         seg_files.append(enc_clean_slice(2, 6.0, 2.0))
 
-        # 3: 8..9.5s BLACK_FRAME
+        # 3: 8..9.5s BLACK_FRAME (CBR filler keeps wire bitrate healthy so LOW_BITRATE does not false-trigger)
         f_black = tmp_dir / "seg_03.mp4"
         subprocess.run(
             [
                 ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
                 "-f", "lavfi", "-i", "color=c=black:s=1280x536:r=30:d=1.5",
-                *common_x264, "-b:v", "3000k", "-x264-params", f"{x264_gop}:filler=1", str(f_black),
+                *common_x264, "-b:v", "3000k", "-minrate", "3000k", "-maxrate", "3000k", "-bufsize", "3000k",
+                "-x264-params", f"{x264_gop}:nal-hrd=cbr:filler=1", str(f_black),
             ],
             check=True,
         )
         seg_files.append(f_black)
 
-        # 4: 9.5..11.0s GRAY_FRAME
+        # 4: 9.5..11.0s GRAY_FRAME (CBR filler keeps wire bitrate healthy)
         f_gray = tmp_dir / "seg_04.mp4"
         subprocess.run(
             [
                 ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
                 "-f", "lavfi", "-i", "color=c=0x808080:s=1280x536:r=30:d=1.5",
-                *common_x264, "-b:v", "3000k", "-x264-params", f"{x264_gop}:filler=1", str(f_gray),
+                *common_x264, "-b:v", "3000k", "-minrate", "3000k", "-maxrate", "3000k", "-bufsize", "3000k",
+                "-x264-params", f"{x264_gop}:nal-hrd=cbr:filler=1", str(f_gray),
             ],
             check=True,
         )
@@ -393,8 +394,8 @@ def build_chaos_proxy(clean_proxy: Path, chaos_out: Path, force: bool = False) -
                 ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
                 "-ss", "20.0", "-t", "1.5", "-i", str(clean_proxy),
                 "-vf", "gblur=sigma=16",
-                *common_x264, "-b:v", "3800k", "-minrate", "3400k", "-maxrate", "4200k", "-bufsize", "3800k",
-                "-x264-params", f"{x264_gop}:filler=1", str(f_blur),
+                *common_x264, "-b:v", "3800k", "-minrate", "3800k", "-maxrate", "3800k", "-bufsize", "3800k",
+                "-x264-params", f"{x264_gop}:nal-hrd=cbr:filler=1", str(f_blur),
             ],
             check=True,
         )
@@ -407,8 +408,8 @@ def build_chaos_proxy(clean_proxy: Path, chaos_out: Path, force: bool = False) -
                 ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
                 "-ss", "21.5", "-t", "1.5", "-i", str(clean_proxy),
                 "-vf", "eq=brightness=0.75:contrast=2.4",
-                *common_x264, "-b:v", "3800k", "-minrate", "3400k", "-maxrate", "4200k", "-bufsize", "3800k",
-                "-x264-params", f"{x264_gop}:filler=1", str(f_over),
+                *common_x264, "-b:v", "3800k", "-minrate", "3800k", "-maxrate", "3800k", "-bufsize", "3800k",
+                "-x264-params", f"{x264_gop}:nal-hrd=cbr:filler=1", str(f_over),
             ],
             check=True,
         )
@@ -436,7 +437,7 @@ def build_chaos_proxy(clean_proxy: Path, chaos_out: Path, force: bool = False) -
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Prepare H.264 RTSP proxies from raw drone video footage.")
-    parser.add_argument("--input", type=Path, default=Path("rstp/test_footage.mov"), help="Source video footage path.")
+    parser.add_argument("--input", type=Path, default=Path("rtsp/test_footage.mov"), help="Source video footage path.")
     parser.add_argument("--out-dir", type=Path, default=Path("outputs/rtsp/proxies"), help="Output proxy directory.")
     parser.add_argument("--force", action="store_true", help="Force rebuild even if cached proxies exist.")
     args = parser.parse_args()

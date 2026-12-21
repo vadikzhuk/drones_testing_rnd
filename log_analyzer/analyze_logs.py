@@ -26,10 +26,11 @@ from typing import Any, Dict, List, Optional, Tuple
 
 os.environ.setdefault("MPLCONFIGDIR", "/tmp/mplconfig")
 import matplotlib
+
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-import matplotlib.gridspec as gridspec
 import numpy as np
+from matplotlib import gridspec
 from pymavlink import mavutil
 from rich.console import Console
 from rich.panel import Panel
@@ -230,6 +231,15 @@ def estimate_cell_count(max_voltage: float) -> int:
     return max(1, round(max_voltage / 4.15))
 
 
+def _msg_time_s(d: Dict[str, Any]) -> float:
+    """Extract monotonic autopilot time in seconds from TimeMS, TimeUS, or _ApproxTimeMS."""
+    if "TimeMS" in d:
+        return float(d["TimeMS"]) / 1000.0
+    if "TimeUS" in d:
+        return float(d["TimeUS"]) / 1_000_000.0
+    return float(d.get("_ApproxTimeMS", 0.0)) / 1000.0
+
+
 # ---------------------------------------------------------------------------
 # 1. ArduPilot DataFlash (.bin) Analyzer & Plotter
 # ---------------------------------------------------------------------------
@@ -247,7 +257,15 @@ def analyze_dataflash_bin(path: Path, out_dir: Path) -> LogReport:
         if mtype in ("FMT", "BAD_DATA"):
             continue
         d = m.to_dict()
-        if "TimeMS" in d:
+        # In ArduPilot 3.x DataFlash logs, GPS.TimeMS is GPS Time-of-Week (up to 604,800,000 ms),
+        # NOT autopilot uptime (which is stored in GPS.T or GPS.TimeUS). Never let GPS.TimeMS
+        # pollute monotonic board uptime used to timestamp timestamp-less records like EV.
+        if mtype == "GPS":
+            if "TimeUS" in d:
+                last_time_ms = float(d["TimeUS"]) / 1000.0
+            elif "T" in d and float(d["T"]) > 0:
+                last_time_ms = float(d["T"])
+        elif "TimeMS" in d:
             last_time_ms = float(d["TimeMS"])
         elif "TimeUS" in d:
             last_time_ms = float(d["TimeUS"]) / 1000.0
@@ -264,7 +282,7 @@ def analyze_dataflash_bin(path: Path, out_dir: Path) -> LogReport:
     for line in fw_lines:
         if "Copter" in line or "Plane" in line or "Rover" in line or "Ardu" in line:
             report.firmware = line
-        elif line.startswith("PX4v") or line.startswith("ChibiOS"):
+        elif line.startswith(("PX4v", "ChibiOS")):
             report.hardware = line
         elif line.startswith("Frame:"):
             report.frame = line.replace("Frame:", "").strip()
@@ -288,14 +306,12 @@ def analyze_dataflash_bin(path: Path, out_dir: Path) -> LogReport:
 
     # Control / Altitude timeline (CTUN)
     ctun = msgs.get("CTUN", [])
-    t0_s = 0.0
     if ctun:
-        ct_t = np.array([c["TimeMS"] / 1000.0 for c in ctun])
-        t0_s = float(ct_t[0])
+        ct_t = np.array([_msg_time_s(c) for c in ctun])
         report.duration_s = float(ct_t[-1] - ct_t[0])
         ct_alt = np.array([c["Alt"] for c in ctun], dtype=float)
-        ct_balt = np.array([c["BarAlt"] for c in ctun], dtype=float)
-        ct_dalt = np.array([c["DAlt"] for c in ctun], dtype=float)
+        ct_balt = np.array([c.get("BarAlt", c.get("BAlt", 0.0)) for c in ctun], dtype=float)
+        ct_dalt = np.array([c.get("DAlt", 0.0) for c in ctun], dtype=float)
         report.max_rel_alt_m = max(report.max_rel_alt_m, float(ct_balt.max()), float(ct_alt.max()))
         report.min_alt_m = float(ct_alt.min())
     else:
@@ -306,30 +322,32 @@ def analyze_dataflash_bin(path: Path, out_dir: Path) -> LogReport:
     for md in msgs.get("MODE", []):
         mnum = int(md.get("ModeNum", md.get("Mode", -1)))
         mname = COPTER_MODES.get(mnum, f"MODE_{mnum}")
-        mt = float(md.get("TimeMS", md.get("_ApproxTimeMS", 0.0))) / 1000.0
+        mt = _msg_time_s(md)
         mode_events.append((mt, mname))
         report.findings.append(
             Finding("INFO", "Flight Mode", f"Mode -> {mname}", f"Switched flight mode to {mname} (id={mnum}).", round(mt, 2))
         )
 
     # Events (EV)
-    ev_ids_seen = []
+    ev_times: Dict[int, float] = {}
     for ev in msgs.get("EV", []):
         eid = int(ev["Id"])
-        ev_ids_seen.append(eid)
         ename = DATAFLASH_EVENTS.get(eid, f"EVENT_{eid}")
-        et = float(ev.get("TimeMS", ev.get("_ApproxTimeMS", 0.0))) / 1000.0
+        et = _msg_time_s(ev)
+        ev_times.setdefault(eid, et)
         report.findings.append(
             Finding("INFO", "Autopilot Event", f"EV {eid}: {ename}", f"Recorded autopilot state transition {ename}.", round(et, 2))
         )
 
     # Explicit Errors (ERR)
+    err_events: List[Tuple[float, int, int, str, str]] = []
     for err in msgs.get("ERR", []):
         sub = int(err["Subsys"])
         code = int(err["ECode"])
-        et = float(err.get("TimeMS", err.get("_ApproxTimeMS", 0.0))) / 1000.0
+        et = _msg_time_s(err)
         sub_name = ERROR_SUBSYSTEMS.get(sub, f"SUBSYS_{sub}")
         code_desc = ERROR_CODES.get((sub, code), f"ECode={code}")
+        err_events.append((et, sub, code, sub_name, code_desc))
         sev = "INFO" if code == 0 else "CRITICAL"
         report.findings.append(
             Finding(
@@ -353,15 +371,20 @@ def analyze_dataflash_bin(path: Path, out_dir: Path) -> LogReport:
         )
 
     # Battery & Dynamic Internal Resistance (CURR / BAT)
-    curr = msgs.get("CURR", [])
+    curr = msgs.get("CURR", []) or msgs.get("BAT", [])
     curr_t = volts = amps = mah = vcc = np.array([])
     rint_fit: Optional[Tuple[float, float]] = None
     if curr:
-        curr_t = np.array([c["TimeMS"] / 1000.0 for c in curr])
-        volts = np.array([c["Volt"] / 100.0 for c in curr])
-        amps = np.array([c["Curr"] / 100.0 for c in curr])
-        mah = np.array([c["CurrTot"] for c in curr], dtype=float)
-        vcc = np.array([c["Vcc"] / 1000.0 for c in curr])
+        curr_t = np.array([_msg_time_s(c) for c in curr])
+        # Old APM 3.x CURR stores centivolts/centiamps; modern BAT stores Volts/Amps directly
+        raw_v = np.array([float(c["Volt"]) for c in curr], dtype=float)
+        volts = raw_v / 100.0 if float(raw_v.max()) > 100.0 else raw_v
+        raw_i = np.array([float(c["Curr"]) for c in curr], dtype=float)
+        amps = raw_i / 100.0 if ("TimeMS" in curr[0] and "Vcc" in curr[0]) else raw_i
+        mah = np.array([float(c.get("CurrTot", 0.0)) for c in curr], dtype=float)
+        if "Vcc" in curr[0]:
+            raw_vcc = np.array([float(c["Vcc"]) for c in curr], dtype=float)
+            vcc = raw_vcc / 1000.0 if float(raw_vcc.max()) > 50.0 else raw_vcc
 
         report.battery_v_start = float(volts[0])
         report.battery_v_min = float(volts.min())
@@ -373,23 +396,36 @@ def analyze_dataflash_bin(path: Path, out_dir: Path) -> LogReport:
 
         active = amps > 3.0
         if int(active.sum()) > 25 and float(np.std(amps[active])) > 1.0:
-            slope, intercept = np.polyfit(amps[active], volts[active], 1)
+            # Detrend State-of-Charge (mAh) depletion via 2-variable OLS:
+            #   V(t) = V0 + alpha * mAh(t) - R_int * I(t)
+            # This prevents gradual OCV discharge from inflating the ohmic R_int slope.
+            mah_active = mah[active]
+            if float(np.std(mah_active)) > 1.0:
+                design = np.column_stack([np.ones(int(active.sum())), mah_active, amps[active]])
+                beta, *_ = np.linalg.lstsq(design, volts[active], rcond=None)
+                slope = float(beta[2])
+                ocv0 = float(beta[0])
+                intercept_mid = float(beta[0] + beta[1] * float(mah_active.mean()))
+            else:
+                slope, intercept_mid = (float(x) for x in np.polyfit(amps[active], volts[active], 1))
+                ocv0 = intercept_mid
             if slope < 0:
                 rint_mohm = float(-slope * 1000.0)
                 report.battery_rint_mohm = round(rint_mohm, 1)
-                rint_fit = (float(slope), float(intercept))
+                rint_fit = (slope, intercept_mid)
                 cell_rint = rint_mohm / max(1, report.battery_cells_est)
                 report.findings.append(
                     Finding(
                         "INSIGHT",
                         "Battery Electrochemistry",
                         f"Estimated Pack Internal Resistance: {rint_mohm:.1f} mOhm ({cell_rint:.1f} mOhm/cell)",
-                        f"Derived from dV/dI linear regression under >3A load ({report.battery_cells_est}S LiPo, "
-                        f"open-circuit voltage ~{intercept:.2f}V, {report.battery_used_mah:.0f}/{parms.get('BATT_CAPACITY', 0):.0f} mAh consumed).",
+                        f"Derived from SoC-detrended dV/dI regression (V = V0 - a*mAh - R_int*I) under >3A load "
+                        f"({report.battery_cells_est}S LiPo, initial OCV ~{ocv0:.2f}V, "
+                        f"{report.battery_used_mah:.0f}/{parms.get('BATT_CAPACITY', 0):.0f} mAh consumed).",
                     )
                 )
 
-        if float(vcc.min()) < 4.65:
+        if len(vcc) > 0 and float(vcc.min()) < 4.65:
             report.findings.append(
                 Finding(
                     "CRITICAL",
@@ -401,28 +437,28 @@ def analyze_dataflash_bin(path: Path, out_dir: Path) -> LogReport:
 
     # Attitude & Crash / Inversion Reconstruction
     att = msgs.get("ATT", [])
-    att_t = roll = droll = pitch = dpitch = yaw = np.array([])
+    att_t = roll = droll = pitch = np.array([])
+    first_inv_t: Optional[float] = None
     if att:
-        att_t = np.array([a["TimeMS"] / 1000.0 for a in att])
+        att_t = np.array([_msg_time_s(a) for a in att])
         roll = np.array([a["Roll"] for a in att], dtype=float)
         droll = np.array([a["DesRoll"] for a in att], dtype=float)
         pitch = np.array([a["Pitch"] for a in att], dtype=float)
-        dpitch = np.array([a["DesPitch"] for a in att], dtype=float)
-        yaw = np.array([a["Yaw"] for a in att], dtype=float)
 
         inverted_mask = np.abs(roll) > 135.0
         if inverted_mask.any():
             first_inv_t = float(att_t[np.argmax(inverted_mask)])
             end_inverted = bool(np.abs(roll[-1]) > 150.0)
             if end_inverted:
+                has_disarm_ev = 11 in ev_times
+                disarm_note = "" if has_disarm_ev else " (no EV=11 DISARMED event recorded)"
                 report.findings.append(
                     Finding(
                         "CRITICAL",
                         "Crash Reconstruction",
                         f"Aircraft Ended Flight Inverted (Roll={roll[-1]:.1f} deg) Without Disarming",
-                        f"Following switch to ACRO mode and full-stick pitch maneuver, aircraft inverted past 135 deg "
-                        f"at t={first_inv_t:.2f}s, impacted ground, and remained armed upside-down until power loss at "
-                        f"t={att_t[-1]:.2f}s (no EV=11 DISARMED event recorded).",
+                        f"Aircraft inverted past 135 deg at t={first_inv_t:.2f}s, impacted ground, and remained "
+                        f"upside-down until log end at t={att_t[-1]:.2f}s{disarm_note}.",
                         round(first_inv_t, 2),
                     )
                 )
@@ -430,100 +466,127 @@ def analyze_dataflash_bin(path: Path, out_dir: Path) -> LogReport:
     # Motors (RCOU): Saturation + Hover Propulsion / CoG Asymmetry
     rcou = msgs.get("RCOU", [])
     rcou_t = ch1 = ch2 = ch3 = ch4 = np.array([])
+    steady_start_t = 0.0
+    sat_ch_name: Optional[str] = None
+    sat_ch_max: float = 0.0
     if rcou:
-        rcou_t = np.array([r["TimeMS"] / 1000.0 for r in rcou])
-        ch1 = np.array([r["Ch1"] for r in rcou], dtype=float)
-        ch2 = np.array([r["Ch2"] for r in rcou], dtype=float)
-        ch3 = np.array([r["Ch3"] for r in rcou], dtype=float)
-        ch4 = np.array([r["Ch4"] for r in rcou], dtype=float)
+        rcou_t = np.array([_msg_time_s(r) for r in rcou])
+        ch1 = np.array([r.get("Ch1", r.get("C1", 0.0)) for r in rcou], dtype=float)
+        ch2 = np.array([r.get("Ch2", r.get("C2", 0.0)) for r in rcou], dtype=float)
+        ch3 = np.array([r.get("Ch3", r.get("C3", 0.0)) for r in rcou], dtype=float)
+        ch4 = np.array([r.get("Ch4", r.get("C4", 0.0)) for r in rcou], dtype=float)
 
-        # Steady hover/loiter window before Acro/crash
+        # Dynamically determine airborne hover window (after takeoff/NOT_LANDED and before Acro/inversion)
+        if 28 in ev_times:
+            steady_start_t = ev_times[28] + 2.0
+        elif len(ct_t) > 0 and (ct_alt > 1.5).any():
+            steady_start_t = float(ct_t[int(np.argmax(ct_alt > 1.5))]) + 2.0
+        elif (ch1 > 1250).any():
+            steady_start_t = float(rcou_t[int(np.argmax(ch1 > 1250))]) + 2.0
         acro_t = next((t for t, m in mode_events if m == "ACRO"), float(rcou_t[-1]))
-        steady = (rcou_t > 85.0) & (rcou_t < min(acro_t - 2.0, float(rcou_t[-1]))) & (ch1 > 1250)
+        steady_end_t = min(acro_t - 2.0, first_inv_t - 2.0 if first_inv_t is not None else float(rcou_t[-1]))
+        steady = (rcou_t > steady_start_t) & (rcou_t < steady_end_t) & (ch1 > 1250)
         if int(steady.sum()) > 100:
             means = [float(ch1[steady].mean()), float(ch2[steady].mean()), float(ch3[steady].mean()), float(ch4[steady].mean())]
             spread = max(means) - min(means)
             if spread > 45.0:
+                diag_diff = abs((means[0] + means[1]) / 2.0 - (means[2] + means[3]) / 2.0)
+                cause_hint = (
+                    "Diagonal CCW pair (M1/M2) vs CW pair (M3/M4) split strongly indicates yaw torque bias "
+                    "(motor mount twist, bent arm, or mismatched prop pitch) or CoG offset."
+                    if diag_diff > 35.0
+                    else "Indicates Center-of-Gravity offset, arm twist, or motor/propeller efficiency mismatch."
+                )
                 report.findings.append(
                     Finding(
                         "INSIGHT",
                         "Propulsion & CoG Balance",
-                        f"Persistent Motor Thrust Asymmetry ({spread:.0f} PWM spread in steady Loiter)",
+                        f"Persistent Motor Thrust Asymmetry ({spread:.0f} PWM spread in steady hover)",
                         f"Mean steady-flight motor PWMs: M1={means[0]:.0f}, M2={means[1]:.0f}, M3={means[2]:.0f}, M4={means[3]:.0f} us. "
-                        "Motors 1 & 2 carry significantly higher load than Motors 3 & 4, indicating Center-of-Gravity offset, "
-                        "arm twist, or motor/propeller efficiency mismatch.",
+                        f"{cause_hint}",
                     )
                 )
 
         # Post-inversion motor windup check
         if len(att_t) > 0 and abs(float(roll[-1])) > 150.0:
             tail = rcou_t > (float(rcou_t[-1]) - 10.0)
-            if tail.any() and max(ch1[tail].max(), ch2[tail].max(), ch3[tail].max(), ch4[tail].max()) >= 1840:
-                report.findings.append(
-                    Finding(
-                        "CRITICAL",
-                        "Motor / ESC Burn Hazard",
-                        "Post-Crash Motor I-Term Saturation While Inverted (Ch2=1853 PWM for >10s)",
-                        "Because ACRO mode remained active while pinned upside-down, the rate PID integrator drove Motor 2 "
-                        "to saturation (1853 PWM) continuously until battery disconnect.",
-                        round(float(rcou_t[-1]) - 10.0, 2),
+            if tail.any():
+                ch_peaks = {
+                    "Ch1": float(ch1[tail].max()),
+                    "Ch2": float(ch2[tail].max()),
+                    "Ch3": float(ch3[tail].max()),
+                    "Ch4": float(ch4[tail].max()),
+                }
+                sat_ch_name, sat_ch_max = max(ch_peaks.items(), key=lambda kv: kv[1])
+                if sat_ch_max >= 1840.0:
+                    report.findings.append(
+                        Finding(
+                            "CRITICAL",
+                            "Motor / ESC Burn Hazard",
+                            f"Post-Crash Motor I-Term Saturation While Inverted ({sat_ch_name}={sat_ch_max:.0f} PWM for >10s)",
+                            f"Because the vehicle remained armed while pinned upside-down, the rate PID integrator drove "
+                            f"{sat_ch_name} to saturation ({sat_ch_max:.0f} PWM) continuously until log end.",
+                            round(float(rcou_t[-1]) - 10.0, 2),
+                        )
                     )
-                )
 
     # Triple IMU Vibration, Impact G-Load & Thermal Divergence
     imu_series: Dict[str, Dict[str, np.ndarray]] = {}
     for iname in ("IMU", "IMU2", "IMU3"):
         im = msgs.get(iname, [])
         if im:
-            it = np.array([x["TimeMS"] / 1000.0 for x in im])
+            it = np.array([_msg_time_s(x) for x in im])
             ax = np.array([x["AccX"] for x in im], dtype=float)
             ay = np.array([x["AccY"] for x in im], dtype=float)
             az = np.array([x["AccZ"] for x in im], dtype=float)
-            temp = np.array([x["Temp"] for x in im], dtype=float)
+            temp = np.array([x.get("Temp", x.get("T", 0.0)) for x in im], dtype=float)
             # Rolling high-frequency vibration proxy (m/s^2)
             vib_z = np.abs(np.diff(az, prepend=az[0])) / math.sqrt(2.0)
             imu_series[iname] = {"t": it, "ax": ax, "ay": ay, "az": az, "temp": temp, "vib_z": vib_z}
 
+    temp_rises: Dict[str, float] = {}
     if imu_series:
         max_az = max(float(np.abs(v["az"]).max()) for v in imu_series.values())
         if max_az > 35.0:
-            p_imu = imu_series.get("IMU2", next(iter(imu_series.values())))
+            p_imu = max(imu_series.values(), key=lambda v: float(np.abs(v["az"]).max()))
             t_imp = float(p_imu["t"][int(np.argmax(np.abs(p_imu["az"])))])
             report.findings.append(
                 Finding(
                     "CRITICAL",
                     "Mechanical Shock / Impact",
                     f"High-G Accelerometer Spike: {max_az:.1f} m/s^2 ({max_az/9.81:.1f} G)",
-                    f"Peak vertical acceleration reached {max_az:.1f} m/s^2 near t={t_imp:.2f}s during Acro descent/impact.",
+                    f"Peak vertical acceleration reached {max_az:.1f} m/s^2 near t={t_imp:.2f}s.",
                     round(t_imp, 2),
                 )
             )
         # Check asymmetric thermal soak across redundant IMUs
         temp_rises = {k: float(v["temp"][-1] - v["temp"][0]) for k, v in imu_series.items()}
         if max(temp_rises.values()) - min(temp_rises.values()) > 8.0:
+            hottest_k, hottest_dv = max(temp_rises.items(), key=lambda kv: kv[1])
+            coolest_dv = max(0.1, min(temp_rises.values()))
             details = ", ".join(f"{k}: +{dv:.1f}C (end {imu_series[k]['temp'][-1]:.1f}C)" for k, dv in temp_rises.items())
             report.findings.append(
                 Finding(
                     "INSIGHT",
                     "Sensor Thermal Forensics",
                     f"Asymmetric Heating Across Redundant IMUs ({details})",
-                    "IMU3 heated >3x faster than IMU1/IMU2 due to board heat-soak from nearby regulator/MCU, "
-                    "which can induce temperature-dependent gyro/accel bias drift on unheated boards.",
+                    f"{hottest_k} heated {hottest_dv / coolest_dv:.1f}x faster than the coolest IMU due to board "
+                    "heat-soak from nearby regulator/MCU, which can induce temperature-dependent gyro/accel bias drift.",
                 )
             )
 
     # EKF4 Innovation Test Ratios & Altitude Divergence
-    ekf4 = msgs.get("EKF4", [])
+    ekf4 = msgs.get("EKF4", []) or msgs.get("XKF4", [])
     ekf_t = sv = sp = sh = sm = np.array([])
     if ekf4:
-        ekf_t = np.array([e["TimeMS"] / 1000.0 for e in ekf4])
+        ekf_t = np.array([_msg_time_s(e) for e in ekf4])
         sv = np.array([e["SV"] for e in ekf4], dtype=float)
         sp = np.array([e["SP"] for e in ekf4], dtype=float)
         sh = np.array([e["SH"] for e in ekf4], dtype=float)
         sm = np.maximum.reduce([
-            np.array([e["SMX"] for e in ekf4], dtype=float),
-            np.array([e["SMY"] for e in ekf4], dtype=float),
-            np.array([e["SMZ"] for e in ekf4], dtype=float),
+            np.array([e.get("SMX", e.get("SM", 0.0)) for e in ekf4], dtype=float),
+            np.array([e.get("SMY", e.get("SM", 0.0)) for e in ekf4], dtype=float),
+            np.array([e.get("SMZ", e.get("SM", 0.0)) for e in ekf4], dtype=float),
         ])
         if len(ct_alt) > 0 and float(ct_alt.min()) < -5.0:
             report.findings.append(
@@ -532,24 +595,26 @@ def analyze_dataflash_bin(path: Path, out_dir: Path) -> LogReport:
                     "EKF State Divergence",
                     f"EKF Vertical Position Diverged Underground ({ct_alt.min():.1f}m vs Baro {ct_balt.min():.1f}m)",
                     f"Simultaneous velocity (SV={sv.max():.2f}), position (SP={sp.max():.2f}), and compass (SM={sm.max():.2f}) "
-                    "innovation spikes >1.0 after impact caused EKF inertial integration to plunge to -15.3m.",
+                    f"innovation spikes >1.0 caused EKF inertial integration to plunge to {ct_alt.min():.1f}m.",
                     round(float(ekf_t[int(np.argmax(sv))]), 2),
                 )
             )
 
     # PM Scheduler Stalls & UBX1 GPS RF Jamming
     pm = msgs.get("PM", [])
+    max_t_us = 0
     if pm:
         max_t_us = max(int(p["MaxT"]) for p in pm)
         max_nlon = max(int(p["NLon"]) for p in pm)
         if max_t_us > 10_000:
+            long_pct = 100.0 * max_nlon / 4000.0
             report.findings.append(
                 Finding(
                     "WARNING",
                     "RTOS / CPU Real-Time Scheduling",
                     f"400 Hz Main Loop Stall of {max_t_us/1000.0:.1f} ms (up to {max_nlon}/4000 long loops per 10s)",
-                    "Nominal 400 Hz control period is 2.5 ms, yet scheduler experienced a 64.6 ms freeze and ~3% long loops "
-                    "while armed (classic microSD DataFlash write latency on Pixhawk NuttX).",
+                    f"Nominal 400 Hz control period is 2.5 ms, yet scheduler experienced a {max_t_us/1000.0:.1f} ms freeze "
+                    f"and ~{long_pct:.1f}% long loops while armed (classic microSD DataFlash write latency on NuttX).",
                 )
             )
 
@@ -607,7 +672,7 @@ def analyze_dataflash_bin(path: Path, out_dir: Path) -> LogReport:
         ax1.scatter([east[-1]], [north[-1]], color="#dc2626", marker="X", s=95, zorder=7, label="Inverted Impact")
         ax1.set_xlabel("East Offset from Home (m)")
         ax1.set_ylabel("North Offset from Home (m)")
-        ax1.set_title(f"1. GPS Trajectory (CMAC Canberra: {lats[0]:.5f}, {lons[0]:.5f})")
+        ax1.set_title(f"1. GPS Trajectory ({lats[0]:.5f}, {lons[0]:.5f})")
         ax1.grid(True, alpha=0.3)
         ax1.axis("equal")
         ax1.legend(loc="best", fontsize=8)
@@ -620,14 +685,17 @@ def analyze_dataflash_bin(path: Path, out_dir: Path) -> LogReport:
         ax2.plot(ct_t, ct_alt, color="#2563eb", lw=1.8, label="EKF Inertial Alt (CTUN.Alt)")
     if gps_valid:
         g_board_t = np.linspace(float(ct_t[0]) if len(ct_t) else 0, float(ct_t[-1]) if len(ct_t) else 1, len(gps_valid))
-        if "T" in gps_valid[0] and gps_valid[0]["T"] > 0:
+        if "TimeUS" in gps_valid[0]:
+            g_board_t = np.array([float(g["TimeUS"]) / 1e6 for g in gps_valid])
+        elif "T" in gps_valid[0] and gps_valid[0]["T"] > 0:
             g_board_t = np.array([g["T"] / 1000.0 for g in gps_valid])
         ax2.plot(g_board_t, rel_alts, ":", color="#16a34a", lw=1.4, label="GPS RelAlt")
     for mt, mname in mode_events:
         if mname == "ACRO":
             ax2.axvline(mt, color="#dc2626", ls="--", lw=1.2, alpha=0.8)
             ax2.text(mt - 3, ax2.get_ylim()[1] * 0.75 if ax2.get_ylim()[1] > 5 else 8, "ACRO", color="#dc2626", fontsize=8, ha="right", fontweight="bold")
-    ax2.set_title("2. Multi-Sensor Altitude & Post-Impact EKF Divergence (-15.3m)")
+    alt_suffix = f" (Min EKF: {ct_alt.min():.1f}m)" if len(ct_alt) > 0 else ""
+    ax2.set_title(f"2. Multi-Sensor Altitude & EKF Tracking{alt_suffix}")
     ax2.set_xlabel("Autopilot Time (s)")
     ax2.set_ylabel("Relative Altitude (m)")
     ax2.grid(True, alpha=0.3)
@@ -644,7 +712,7 @@ def analyze_dataflash_bin(path: Path, out_dir: Path) -> LogReport:
         ax3_r.plot(curr_t, amps, color="#ea580c", lw=1.1, alpha=0.85)
         ax3_r.plot(curr_t, mah / 50.0, "--", color="#7c3aed", lw=1.4, label="Used mAh / 50")
         ax3_r.set_ylabel("Current (A)  |  Used mAh / 50", color="#ea580c")
-        ax3.set_title(f"3. 4S Battery Telemetry (Used {report.battery_used_mah:.0f} mAh, Peak {report.battery_max_current_a:.1f}A)")
+        ax3.set_title(f"3. {report.battery_cells_est}S Battery Telemetry (Used {report.battery_used_mah:.0f} mAh, Peak {report.battery_max_current_a:.1f}A)")
         ax3.set_xlabel("Autopilot Time (s)")
         ax3.grid(True, alpha=0.3)
         lines1, labels1 = ax3.get_legend_handles_labels()
@@ -660,7 +728,8 @@ def analyze_dataflash_bin(path: Path, out_dir: Path) -> LogReport:
         ax4.axhspan(150, 190, color="#fee2e2", alpha=0.5)
         ax4.axhspan(-190, -150, color="#fee2e2", alpha=0.5, label="Inverted Zone (|Roll|>150°)")
         ax4.set_ylim(-195, 195)
-        ax4.set_title("4. Attitude Tracking & t=239s Acro Flip -> Inverted Crash")
+        inv_suffix = f" (Inverted @ t={first_inv_t:.1f}s)" if first_inv_t is not None else ""
+        ax4.set_title(f"4. Attitude Tracking{inv_suffix}")
         ax4.set_xlabel("Autopilot Time (s)")
         ax4.set_ylabel("Angle (deg)")
         ax4.grid(True, alpha=0.3)
@@ -670,12 +739,19 @@ def analyze_dataflash_bin(path: Path, out_dir: Path) -> LogReport:
     ax5 = fig.add_subplot(gs[2, 0])
     if len(rcou_t) > 0:
         step = max(1, len(rcou_t) // 2500)
-        ax5.plot(rcou_t[::step], ch1[::step], lw=1.0, alpha=0.85, label="M1 (Ch1)")
-        ax5.plot(rcou_t[::step], ch2[::step], lw=1.2, alpha=0.90, color="#dc2626", label="M2 (Ch2 - Saturates 1853!)")
-        ax5.plot(rcou_t[::step], ch3[::step], lw=1.0, alpha=0.85, label="M3 (Ch3)")
-        ax5.plot(rcou_t[::step], ch4[::step], lw=1.0, alpha=0.85, label="M4 (Ch4)")
+        m_labels = {
+            "Ch1": f"M1 (Ch1 - Saturates {sat_ch_max:.0f}!)" if sat_ch_name == "Ch1" and sat_ch_max >= 1840 else "M1 (Ch1)",
+            "Ch2": f"M2 (Ch2 - Saturates {sat_ch_max:.0f}!)" if sat_ch_name == "Ch2" and sat_ch_max >= 1840 else "M2 (Ch2)",
+            "Ch3": f"M3 (Ch3 - Saturates {sat_ch_max:.0f}!)" if sat_ch_name == "Ch3" and sat_ch_max >= 1840 else "M3 (Ch3)",
+            "Ch4": f"M4 (Ch4 - Saturates {sat_ch_max:.0f}!)" if sat_ch_name == "Ch4" and sat_ch_max >= 1840 else "M4 (Ch4)",
+        }
+        ax5.plot(rcou_t[::step], ch1[::step], lw=1.0, alpha=0.85, label=m_labels["Ch1"])
+        ax5.plot(rcou_t[::step], ch2[::step], lw=1.2, alpha=0.90, color="#dc2626", label=m_labels["Ch2"])
+        ax5.plot(rcou_t[::step], ch3[::step], lw=1.0, alpha=0.85, label=m_labels["Ch3"])
+        ax5.plot(rcou_t[::step], ch4[::step], lw=1.0, alpha=0.85, label=m_labels["Ch4"])
         ax5.axhline(1850, color="#dc2626", ls="--", lw=1.0, alpha=0.6)
-        ax5.set_title("5. Motor PWM Outputs (Hover Imbalance + Inverted M2 Saturation)")
+        sat_title = f" + {sat_ch_name} Saturation ({sat_ch_max:.0f} us)" if sat_ch_name and sat_ch_max >= 1840 else ""
+        ax5.set_title(f"5. Motor PWM Outputs (Hover Balance{sat_title})")
         ax5.set_xlabel("Autopilot Time (s)")
         ax5.set_ylabel("PWM Pulse Width (us)")
         ax5.grid(True, alpha=0.3)
@@ -690,7 +766,9 @@ def analyze_dataflash_bin(path: Path, out_dir: Path) -> LogReport:
         ax6.plot(ekf_t, sm, color="#9333ea", lw=1.3, label="Compass Var (max SM)")
         ax6.axhline(0.8, color="#f59e0b", ls="--", lw=1.2, label="FS_EKF_THRESH (0.8)")
         ax6.axhline(1.0, color="#dc2626", ls=":", lw=1.2, label="Critical Limit (1.0)")
-        ax6.set_title("6. EKF4 Innovation Test Ratios (ERR Subsys=16 ECode=2 @ 241.9s)")
+        ekf_err = next((e for e in err_events if e[1] == 16 and e[2] != 0), None)
+        ekf_suffix = f" (ERR Subsys=16 ECode={ekf_err[2]} @ {ekf_err[0]:.1f}s)" if ekf_err else ""
+        ax6.set_title(f"6. EKF Innovation Test Ratios{ekf_suffix}")
         ax6.set_xlabel("Autopilot Time (s)")
         ax6.set_ylabel("Normalized Variance Ratio")
         ax6.grid(True, alpha=0.3)
@@ -726,10 +804,10 @@ def analyze_dataflash_bin(path: Path, out_dir: Path) -> LogReport:
                 rint_fit[0] * xs + rint_fit[1],
                 color="#dc2626",
                 lw=2.2,
-                label=f"Linear Fit: R_int = {report.battery_rint_mohm:.1f} mΩ\n(~{report.battery_rint_mohm/max(1,report.battery_cells_est):.1f} mΩ/cell)",
+                label=f"SoC-Detrended Fit: R_int = {report.battery_rint_mohm:.1f} mΩ\n(~{report.battery_rint_mohm/max(1,report.battery_cells_est):.1f} mΩ/cell)",
             )
             ax_a.legend(loc="upper right", fontsize=8.5)
-        ax_a.set_title("A. Battery Voltage Sag vs Load Current (Internal Resistance)")
+        ax_a.set_title("A. Battery Voltage Sag vs Load Current (SoC-Detrended R_int)")
         ax_a.set_xlabel("Current Draw (A)")
         ax_a.set_ylabel("Terminal Voltage (V)")
         ax_a.grid(True, alpha=0.3)
@@ -746,7 +824,11 @@ def analyze_dataflash_bin(path: Path, out_dir: Path) -> LogReport:
         step = max(1, len(it) // 2000)
         ax_b2.plot(it[::step], vz[::step], color="#94a3b8", alpha=0.45, lw=0.8, label="|dAccZ| Shock/Vib")
         ax_b2.set_ylabel("HF AccZ Delta (m/s²)", color="#64748b")
-    ax_b.set_title("B. Triple-IMU Asymmetric Thermal Soak (IMU3 +16.5°C Heat Soak)")
+    if temp_rises:
+        hot_k, hot_dv = max(temp_rises.items(), key=lambda kv: kv[1])
+        ax_b.set_title(f"B. Redundant IMU Thermal Soak ({hot_k} +{hot_dv:.1f}°C Peak Rise)")
+    else:
+        ax_b.set_title("B. Redundant IMU Thermal Soak & Vibration")
     ax_b.set_xlabel("Autopilot Time (s)")
     ax_b.set_ylabel("Sensor Die Temperature (°C)")
     ax_b.grid(True, alpha=0.3)
@@ -756,7 +838,8 @@ def analyze_dataflash_bin(path: Path, out_dir: Path) -> LogReport:
     ax_c = fig2.add_subplot(gs2[1, 0])
     if len(rcou_t) > 0:
         acro_t = next((t for t, m in mode_events if m == "ACRO"), float(rcou_t[-1]))
-        steady = (rcou_t > 85.0) & (rcou_t < min(acro_t - 2.0, float(rcou_t[-1]))) & (ch1 > 1250)
+        steady_end_t = min(acro_t - 2.0, first_inv_t - 2.0 if first_inv_t is not None else float(rcou_t[-1]))
+        steady = (rcou_t > steady_start_t) & (rcou_t < steady_end_t) & (ch1 > 1250)
         if steady.any():
             data_m = [ch1[steady], ch2[steady], ch3[steady], ch4[steady]]
             bp = ax_c.boxplot(data_m, tick_labels=["Motor 1\n(Ch1)", "Motor 2\n(Ch2)", "Motor 3\n(Ch3)", "Motor 4\n(Ch4)"], patch_artist=True, showfliers=False)
@@ -770,11 +853,11 @@ def analyze_dataflash_bin(path: Path, out_dir: Path) -> LogReport:
                 ax_c.text(idx_m, mv + 10, f"{mv:.0f} µs", ha="center", fontsize=8.5, fontweight="bold")
             ax_c.axhline(float(np.mean(means)), color="#64748b", ls="--", lw=1.1, label=f"Fleet Avg ({np.mean(means):.0f} µs)")
             ax_c.legend(loc="upper right", fontsize=8.5)
-            ax_c.set_title(f"C. Steady-Loiter Motor Thrust Distribution (+{max(means)-min(means):.0f} µs Motor Split)")
+            ax_c.set_title(f"C. Steady-Hover Motor Thrust Distribution (+{max(means)-min(means):.0f} µs Split)")
         else:
-            ax_c.set_title("C. Steady-Loiter Motor Thrust Distribution")
+            ax_c.set_title("C. Steady-Hover Motor Thrust Distribution")
     else:
-        ax_c.set_title("C. Steady-Loiter Motor Thrust Distribution")
+        ax_c.set_title("C. Steady-Hover Motor Thrust Distribution")
     ax_c.set_ylabel("Motor Command PWM (µs)")
     ax_c.grid(True, axis="y", alpha=0.3)
 
@@ -790,14 +873,15 @@ def analyze_dataflash_bin(path: Path, out_dir: Path) -> LogReport:
         ax_d2 = ax_d.twinx()
         ax_d2.plot(pm_idx, nlon, "-o", color="#2563eb", lw=1.6, markersize=4, label="Long Loops (>3ms) / 10s")
         if ubx1:
-            u_t = np.array([u["TimeMS"] / 1000.0 for u in ubx1])
+            u_t = np.array([_msg_time_s(u) for u in ubx1])
             jam = np.array([u["jamInd"] for u in ubx1])
             ax_d2.plot(u_t, jam, ":", color="#7c3aed", lw=1.4, label="GPS RF jamInd (0-255)")
         ax_d2.set_ylabel("Count / Jamming Index", color="#2563eb")
         l1, lb1 = ax_d.get_legend_handles_labels()
         l2, lb2 = ax_d2.get_legend_handles_labels()
         ax_d.legend(l1 + l2, lb1 + lb2, loc="upper right", fontsize=8)
-    ax_d.set_title("D. Autopilot 400Hz Scheduler Overruns (64.6ms Spike) & GPS RF Noise")
+    stall_suffix = f" ({max_t_us/1000.0:.1f}ms Peak)" if max_t_us > 0 else ""
+    ax_d.set_title(f"D. Autopilot 400Hz Scheduler Overruns{stall_suffix} & GPS RF Noise")
     ax_d.set_xlabel("Approximate Session Time (s)")
     ax_d.grid(True, alpha=0.3)
 
@@ -875,7 +959,7 @@ def analyze_mavlink_tlog(path: Path, out_dir: Path) -> LogReport:
         report.duration_s = round(last_ts - t0, 2)
 
     # Parse STATUSTEXT alerts & firmware banners
-    prearm_count = 0
+    prearm_msgs: Counter[str] = Counter()
     low_batt_times: List[float] = []
     ground_starts: List[float] = []
     for st in msgs.get("STATUSTEXT", []):
@@ -884,12 +968,12 @@ def analyze_mavlink_tlog(path: Path, out_dir: Path) -> LogReport:
         t_ev = float(st["_t"])
         if "Copter" in txt or "Plane" in txt or "Rover" in txt:
             report.firmware = txt
-        elif txt.startswith("PX4v") or txt.startswith("ChibiOS"):
+        elif txt.startswith(("PX4v", "ChibiOS")):
             report.hardware = txt
         elif txt.startswith("Frame:"):
             report.frame = txt.replace("Frame:", "").strip()
         elif "PreArm:" in txt or "Arm:" in txt:
-            prearm_count += 1
+            prearm_msgs[txt] += 1
         elif "Low Battery" in txt:
             low_batt_times.append(t_ev)
             report.findings.append(
@@ -898,13 +982,15 @@ def analyze_mavlink_tlog(path: Path, out_dir: Path) -> LogReport:
         elif "GROUND START" in txt:
             ground_starts.append(t_ev)
 
+    prearm_count = sum(prearm_msgs.values())
     if prearm_count > 0:
+        top_reasons = " & ".join(f"'{k}'" for k, _ in prearm_msgs.most_common(2))
         report.findings.append(
             Finding(
                 "WARNING",
                 "Pre-Flight Readiness",
-                f"{prearm_count} PreArm / Arming Rejections ('PreArm: Need 3D Fix' & 'Arm: Safety Switch')",
-                f"Operator attempted to arm {prearm_count} times before 3D GPS lock or hardware safety-switch disengagement "
+                f"{prearm_count} PreArm / Arming Rejections ({top_reasons})",
+                f"Operator attempted to arm {prearm_count} times before pre-arm checks cleared "
                 f"across {len(ground_starts)} power-up/calibration cycles.",
             )
         )
@@ -966,12 +1052,11 @@ def analyze_mavlink_tlog(path: Path, out_dir: Path) -> LogReport:
 
     # VFR_HUD
     vfr = msgs.get("VFR_HUD", [])
-    vfr_t = vfr_alt = vfr_spd = vfr_thr = np.array([])
+    vfr_t = vfr_alt = vfr_spd = np.array([])
     if vfr:
         vfr_t = np.array([v["_t"] for v in vfr], dtype=float)
         vfr_alt = np.array([v["alt"] for v in vfr], dtype=float)
         vfr_spd = np.array([v["groundspeed"] for v in vfr], dtype=float)
-        vfr_thr = np.array([v["throttle"] for v in vfr], dtype=float)
         report.max_rel_alt_m = float(vfr_alt.max())
         report.min_alt_m = float(vfr_alt.min())
         report.max_groundspeed_ms = float(vfr_spd.max())
@@ -1054,14 +1139,14 @@ def analyze_mavlink_tlog(path: Path, out_dir: Path) -> LogReport:
 
     fig = plt.figure(figsize=(16, 12), dpi=150)
     fig.suptitle(
-        f"GCS MAVLink Telemetry Dashboard — {path.name} ({report.firmware}, 11 Sorties / 2 Batteries)",
+        f"GCS MAVLink Telemetry Dashboard — {path.name} ({report.firmware}, {len(armed_windows)} Sorties)",
         fontsize=13.5,
         fontweight="bold",
         y=0.985,
     )
     gs = gridspec.GridSpec(3, 2, figure=fig, hspace=0.36, wspace=0.22, top=0.93, bottom=0.05, left=0.06, right=0.97)
 
-    # Panel 1: 2D GPS Ground Track across 11 sorties
+    # Panel 1: 2D GPS Ground Track across sorties
     ax1 = fig.add_subplot(gs[0, 0])
     if len(lats) > 0:
         east, north = latlon_to_enu_m(lats, lons)
@@ -1070,39 +1155,42 @@ def analyze_mavlink_tlog(path: Path, out_dir: Path) -> LogReport:
         cbar = fig.colorbar(sc, ax=ax1, pad=0.02)
         cbar.set_label("Session Time (min)", fontsize=8)
         ax1.scatter([east[0]], [north[0]], color="#16a34a", s=70, marker="^", zorder=5, label="Initial Home")
-        ax1.set_title(f"1. Multi-Sortie GPS Ground Track (Canberra: {lats[0]:.5f}, {lons[0]:.5f})")
+        ax1.set_title(f"1. Multi-Sortie GPS Ground Track ({lats[0]:.5f}, {lons[0]:.5f})")
         ax1.set_xlabel("East Offset (m)")
         ax1.set_ylabel("North Offset (m)")
         ax1.axis("equal")
         ax1.grid(True, alpha=0.3)
         ax1.legend(loc="upper right", fontsize=8)
 
-    # Panel 2: Altitude & Groundspeed with 11 Armed Windows
+    # Panel 2: Altitude & Groundspeed with Armed Windows
     ax2 = fig.add_subplot(gs[0, 1])
     if len(vfr_t) > 0:
         for idx_w, (wa, wb) in enumerate(armed_windows):
             ax2.axvspan(wa / 60.0, wb / 60.0, color="#dbeafe", alpha=0.65, label="Armed Sortie" if idx_w == 0 else None)
         ax2.plot(vfr_t / 60.0, vfr_alt, color="#2563eb", lw=1.4, label="Relative Altitude (m)")
         ax2.plot(vfr_t / 60.0, vfr_spd, color="#0d9488", lw=1.1, alpha=0.85, label="Groundspeed (m/s)")
-        ax2.set_title("2. Altitude & Groundspeed Across 11 Armed Sorties")
+        ax2.set_title(f"2. Altitude & Groundspeed Across {len(armed_windows)} Armed Sorties")
         ax2.set_xlabel("Session Time (minutes)")
         ax2.set_ylabel("Meters  |  m/s")
         ax2.grid(True, alpha=0.3)
         ax2.legend(loc="upper left", fontsize=8)
 
-    # Panel 3: 3S Battery Voltage Collapse & Low-Battery Warnings
+    # Panel 3: Battery Voltage & Low-Battery Warnings
     ax3 = fig.add_subplot(gs[1, 0])
     if len(sys_t) > 0:
         v_clean = np.where(vbat > 5.0, vbat, np.nan)
-        ax3.plot(sys_t / 60.0, v_clean, color="#16a34a", lw=1.5, label="3S Pack Voltage (V)")
-        ax3.axhline(9.9, color="#f59e0b", ls="--", lw=1.1, label="3.3V/cell Safe Floor (9.9V)")
-        ax3.axhline(9.0, color="#dc2626", ls=":", lw=1.2, label="3.0V/cell Damage Limit (9.0V)")
+        cells = max(1, report.battery_cells_est)
+        safe_floor_v = 3.3 * cells
+        dmg_floor_v = 3.0 * cells
+        ax3.plot(sys_t / 60.0, v_clean, color="#16a34a", lw=1.5, label=f"{cells}S Pack Voltage (V)")
+        ax3.axhline(safe_floor_v, color="#f59e0b", ls="--", lw=1.1, label=f"3.3V/cell Safe Floor ({safe_floor_v:.1f}V)")
+        ax3.axhline(dmg_floor_v, color="#dc2626", ls=":", lw=1.2, label=f"3.0V/cell Damage Limit ({dmg_floor_v:.1f}V)")
         for idx_lb, lbt in enumerate(low_batt_times):
             ax3.axvline(lbt / 60.0, color="#dc2626", lw=1.4, alpha=0.85, label="'Low Battery!' Alert" if idx_lb == 0 else None)
         ax3_r = ax3.twinx()
         ax3_r.plot(sys_t / 60.0, ibat, color="#ea580c", lw=0.9, alpha=0.55, label="Current (A)")
         ax3_r.set_ylabel("Current Draw (A)", color="#ea580c")
-        ax3.set_title(f"3. Dual-Battery Usage & Over-Discharge to {report.battery_v_min:.2f}V ({report.battery_min_cell_v:.2f}V/cell!)")
+        ax3.set_title(f"3. {cells}S Battery Usage & Min Voltage {report.battery_v_min:.2f}V ({report.battery_min_cell_v:.2f}V/cell)")
         ax3.set_xlabel("Session Time (minutes)")
         ax3.set_ylabel("Battery Voltage (V)", color="#16a34a")
         ax3.grid(True, alpha=0.3)

@@ -1,7 +1,7 @@
 [project]
 name = "drones-testing-rnd"
 version = "0.1.0"
-description = "Drone flight log forensics (.bin DataFlash & .tlog MAVLink) and real-time RTSP video stream simulation & QoS/CV defect analysis"
+description = "Drone flight log forensics (.bin/.tlog), real-time RTSP video QoS/CV defect analysis, ISR gimbal QA, and 240fps glass-to-glass latency benchmarking"
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [
@@ -25,13 +25,15 @@ drone-rtsp-prepare = "rtsp_testing.prepare_proxy:main"
 drone-rtsp-sim = "rtsp_testing.rtsp_simulator:main"
 drone-rtsp-analyze = "rtsp_testing.rtsp_analyzer:main"
 drone-rtsp-demo = "rtsp_testing.run_e2e_demo:main"
+drone-gimbal-qa = "gimbal_qa.analyze_gimbal:main"
+drone-latency-bench = "latency_bench.measure_latency:main"
 
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["log_analyzer", "rtsp_testing"]
+packages = ["log_analyzer", "rtsp_testing", "gimbal_qa", "latency_bench"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -40,3 +42,7 @@ python_files = ["test_*.py"]
 [tool.ruff]
 line-length = 120
 target-version = "py39"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "W", "B", "I", "C4", "PIE", "SIM", "RUF"]
+ignore = ["E402", "RUF001", "SIM105"]

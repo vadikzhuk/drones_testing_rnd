@@ -31,8 +31,8 @@ htmlcov/
 # Drone Raw Footage, Telemetry Logs & Generated Analysis Outputs
 # =============================================================================
 # Keep folder structure via .gitkeep, ignore heavy raw footage & flight logs
-rstp/*
-!rstp/.gitkeep
+rtsp/*
+!rtsp/.gitkeep
 logs/*
 !logs/.gitkeep
 

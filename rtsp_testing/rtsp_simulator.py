@@ -4,7 +4,7 @@ Drone Video RTSP/1.0 Stream Simulator & Fault Injector
 ======================================================
 Serves a genuine RFC-2326 RTSP/1.0 + RFC-6184 H.264 RTP stream (supporting BOTH
 RTP-over-TCP interleaved framing and RTP-over-UDP unicast) from stored drone
-footage (`rstp/test_footage.mov` or any MP4/MOV file).
+footage (`rtsp/test_footage.mov` or any MP4/MOV file).
 
 Architecture:
   - Extracts Annex-B H.264 Access Units (frames) + SPS/PPS parameter sets via
@@ -238,6 +238,11 @@ class DroneRTSPServer:
         self.udp_send_sock: Optional[socket.socket] = None
         self.server_udp_port: int = 50000
         self.rng = random.Random(42)
+        self.current_seq: int = 100
+        self.current_rtp_ts: int = 0
+        self.idr_indices: List[int] = [
+            i for i, au in enumerate(self.access_units) if any((n[0] & 0x1F) == 5 for n in au)
+        ] or [0]
 
     @property
     def url(self) -> str:
@@ -288,14 +293,42 @@ class DroneRTSPServer:
         time.sleep(0.05)  # Allow initial RTSP client RTP receiver loop to enter recv()
 
         delay_queue: Deque[Tuple[float, bytes]] = collections.deque()
-        seq = 100
-        rtp_ts = 0
-        ts_step = int(round(90000.0 / self.fps))
+        seq = self.current_seq
+        rtp_ts = self.current_rtp_ts
+        ts_step = round(90000.0 / self.fps)
         total_frames_sent = 0
         max_frames = (self.loops * len(self.access_units)) if self.loops > 0 else None
         t0 = time.monotonic()
+        was_idle = False
 
         while not self.stop_event.is_set():
+            with self.sessions_lock:
+                has_playing = any(s.playing for s in self.sessions.values())
+
+            # Pause advancing the stream when no clients are connected so a subsequent
+            # client (e.g., analyzer connecting after a VideoCapture probe) starts cleanly
+            # on frame 0 / IDR rather than mid-GOP.
+            if not has_playing:
+                delay_queue.clear()
+                was_idle = True
+                time.sleep(0.02)
+                continue
+
+            if was_idle or self.resync_idr.is_set():
+                was_idle = False
+                self.resync_idr.clear()
+                delay_queue.clear()
+                if self.loops <= 0:
+                    total_frames_sent = 0
+                else:
+                    # Snap forward to nearest IDR boundary if joining mid-clip
+                    cur_au = total_frames_sent % len(self.access_units)
+                    if cur_au not in self.idr_indices:
+                        nxt_idr = next((idx for idx in self.idr_indices if idx > cur_au), len(self.access_units))
+                        total_frames_sent += nxt_idr - cur_au
+                t0 = time.monotonic() - (total_frames_sent / self.fps)
+                time.sleep(0.03)
+
             if max_frames is not None and total_frames_sent >= max_frames and not delay_queue:
                 print("[RTSP Simulator] Completed requested playback loop(s).", flush=True)
                 self.stop_event.set()
@@ -322,10 +355,12 @@ class DroneRTSPServer:
             has_idr = any((n[0] & 0x1F) == 5 for n in au_nals)
             has_sps = any((n[0] & 0x1F) == 7 for n in au_nals)
             if has_idr and not has_sps:
-                au_nals = [self.sps, self.pps] + au_nals
+                au_nals = [self.sps, self.pps, *au_nals]
 
             pkts, seq = packetize_au_rfc6184(au_nals, rtp_ts=rtp_ts, seq_start=seq)
             rtp_ts = (rtp_ts + ts_step) & 0xFFFFFFFF
+            self.current_seq = seq
+            self.current_rtp_ts = rtp_ts
             total_frames_sent += 1
 
             phase = (au_idx / self.fps)
@@ -345,9 +380,8 @@ class DroneRTSPServer:
                         continue
 
                     # Network Fault B (27.5s - 29.8s): 22% Wire RTP Packet Loss on P-slices
-                    if 27.5 <= phase <= 29.8:
-                        if not is_critical_h264_rtp_packet(pkt) and self.rng.random() < 0.22:
-                            continue
+                    if 27.5 <= phase <= 29.8 and not is_critical_h264_rtp_packet(pkt) and self.rng.random() < 0.22:
+                        continue
 
                 if delay_queue:
                     release_t = max(now, delay_queue[-1][0] + 0.0004)
@@ -370,7 +404,7 @@ class DroneRTSPServer:
             if end_idx >= 0:
                 raw_block = bytes(buf[:end_idx]).decode("utf-8", errors="replace")
                 del buf[: end_idx + 4]
-                lines = [l for l in raw_block.split("\r\n") if l]
+                lines = [ln for ln in raw_block.split("\r\n") if ln]
                 if not lines:
                     continue
                 parts = lines[0].split()
@@ -431,7 +465,7 @@ class DroneRTSPServer:
                 req = self._read_rtsp_request(conn, buf)
                 if req is None:
                     break
-                method, uri, headers = req
+                method, _uri, headers = req
                 cseq = headers.get("cseq", "1")
 
                 if method == "OPTIONS":
@@ -494,6 +528,7 @@ class DroneRTSPServer:
                     with self.sessions_lock:
                         if session_id in self.sessions:
                             self.sessions[session_id].playing = True
+                    self.resync_idr.set()
                     self._send_rtsp_response(
                         conn,
                         send_lock,
@@ -502,7 +537,7 @@ class DroneRTSPServer:
                         {
                             "Session": session_id,
                             "Range": "npt=0.000-",
-                            "RTP-Info": f"url={self.url}/trackID=0;seq=100;rtptime=0",
+                            "RTP-Info": f"url={self.url}/trackID=0;seq={self.current_seq};rtptime={self.current_rtp_ts}",
                         },
                     )
                     self.play_started.set()
@@ -558,7 +593,7 @@ class DroneRTSPServer:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Simulate a drone RTSP video stream from stored footage.")
-    parser.add_argument("--source", type=Path, default=Path("rstp/test_footage.mov"), help="Input video file.")
+    parser.add_argument("--source", type=Path, default=Path("rtsp/test_footage.mov"), help="Input video file.")
     parser.add_argument("--proxy-dir", type=Path, default=Path("outputs/rtsp/proxies"), help="Cached H.264 proxy dir.")
     parser.add_argument("--mode", choices=["clean", "chaos"], default="chaos", help="Stream clean video or fault-injected chaos reel.")
     parser.add_argument("--host", default="127.0.0.1", help="Bind address.")
